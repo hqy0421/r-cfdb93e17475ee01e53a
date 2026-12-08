@@ -34,6 +34,40 @@ export function encodePlate(layer) {
   return { layerId: layer.id, ink: layer.ink, paths, coords, stops };
 }
 
+function fnv1aHex(bytes) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function bufferFingerprint(buffer, byteOffset, byteLength) {
+  return fnv1aHex(new Uint8Array(buffer, byteOffset, byteLength));
+}
+
+// Stable fingerprint of the exact plate geometry that would be handed to a
+// station. The coordinate buffers carry knots and handles; the path directory
+// additionally carries stroke ids, closure and tool diameter, which the
+// coordinates do not. Two plates share a fingerprint only when their traced
+// input is identical at every byte that affects the toolpath.
+export function plateFingerprint(layer) {
+  const packet = encodePlate(layer);
+  const coords = bufferFingerprint(packet.coords.buffer, packet.coords.byteOffset, packet.coords.byteLength);
+  const stops = bufferFingerprint(packet.stops.buffer, packet.stops.byteOffset, packet.stops.byteLength);
+  const directory = packet.paths
+    .map(path => path.id + '=' + (path.closed ? 1 : 0) + '@' + path.width)
+    .join(';');
+  return [
+    coords,
+    stops,
+    packet.coords.length,
+    packet.stops.length,
+    directory,
+  ].join('/');
+}
+
 export function validatePacket(packet) {
   if (!(packet.coords instanceof Float64Array) || !(packet.stops instanceof Uint32Array)) {
     throw new TypeError('Plate has invalid coordinate buffers');

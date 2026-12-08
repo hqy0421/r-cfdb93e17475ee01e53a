@@ -1,9 +1,11 @@
 import { DrawingDesk } from '../artwork/editor.js';
+import { findLayer } from '../artwork/document.js';
 import { loadSample } from '../artwork/samples.js';
 import { planRun, cancelled, checkSignal } from '../execution/plan.js';
 import { executePlan } from '../execution/runner.js';
 import { StationPool } from '../execution/pool.js';
 import { ProofAssembly, currentProof } from '../proof/assembly.js';
+import { PlateProofStore, rebasedProof } from '../proof/store.js';
 import { pickProof } from '../proof/picking.js';
 import { CutQueue } from '../press/transport.js';
 import { prepareProgram, releaseDecision } from '../press/program.js';
@@ -28,19 +30,42 @@ export class StudioSession extends EventTarget {
     this.active = null;
     this.lastMessage = 'Ready to trace';
     this.serial = 0;
+    this.plateCache = new PlateProofStore();
+    this.lastRun = null;
     this.desk.subscribe(event => {
-      if (event.type === 'revision') {
-        this.cancel(event.detail);
-        this.proof = null;
-        this.pick = null;
-        this.lastMessage = event.detail;
-      }
+      if (event.type === 'revision') this.handleRevision(event.detail);
       this.emit(event.type);
     });
   }
 
   emit(topic) {
     this.dispatchEvent(new CustomEvent('change', { detail: topic }));
+  }
+
+  // A document revision can be served entirely from cached plate proofs:
+  // a stack-order swap, a visibility change or an undo to already-traced
+  // geometry only rebinds the same plates to the new order/set. Otherwise the
+  // current proof is invalidated and the next tracing run dispatches only
+  // the plates whose geometry or grade is not cached.
+  handleRevision(label) {
+    this.cancel(label);
+    this.pick = null;
+    const rebased = this.tryRebaseProof();
+    if (rebased) {
+      this.proof = rebased;
+      this.lastMessage = 'Plate stack updated';
+    } else {
+      this.proof = null;
+      this.lastMessage = label;
+    }
+  }
+
+  tryRebaseProof() {
+    try {
+      return rebasedProof(this.desk, this.quality, this.plateCache, ++this.serial);
+    } catch {
+      return null;
+    }
   }
 
   sample(key) {
@@ -102,14 +127,45 @@ export class StudioSession extends EventTarget {
       state.progress.set(job.id, { done, total });
       this.emit('progress');
     };
+    // Incremental continuation: after an edit bumped the revision at the same
+    // grade and on the same lane, only plates without a matching cached proof
+    // are dispatched. Cached plates are accepted into the same assembly so the
+    // result is still the complete whole-drawing proof. A repeat trace at the
+    // same revision, a lane switch or a grade switch always runs every job so
+    // timing measurements and both-lane parity stay genuine.
+    const incremental = Boolean(this.lastRun) &&
+      this.lastRun.drawingId === plan.drawingId &&
+      this.lastRun.quality === quality &&
+      this.lastRun.mode === mode &&
+      this.lastRun.revision !== plan.revision;
+    const pending = [];
+    const freshTraces = [];
     try {
+      if (incremental) {
+        for (const job of plan.jobs) {
+          const layer = findLayer(document, job.layerId);
+          const record = this.plateCache.lookup(layer, quality);
+          if (!record) {
+            pending.push(job);
+            continue;
+          }
+          assembly.accept(job, this.plateCache.receiptFor(job, record));
+          state.progress.set(job.id, { done: job.paths, total: job.paths });
+        }
+        this.emit('progress');
+      } else {
+        pending.push(...plan.jobs);
+      }
+      const dispatchPlan = { ...plan, jobs: Object.freeze(pending) };
+      const onReceipt = (job, receipt) => {
+        assembly.accept(job, receipt);
+        this.plateCache.remember(findLayer(document, job.layerId), quality, receipt);
+        freshTraces.push(receipt.trace);
+        onProgress(job, job.paths, job.paths);
+      };
       await executePlan({
-        document, plan, pool: this.pool, mode, signal,
-        onProgress,
-        onReceipt(job, receipt) {
-          assembly.accept(job, receipt);
-          onProgress(job, job.paths, job.paths);
-        },
+        document, plan: dispatchPlan, pool: this.pool, mode, signal,
+        onProgress, onReceipt,
       });
       await settleFrame();
       checkSignal(signal);
@@ -117,8 +173,11 @@ export class StudioSession extends EventTarget {
       const proof = assembly.finish();
       if (!currentProof(proof, desk, this.quality)) throw cancelled('Drawing changed');
       const measurement = this.clock.close(state.windowStart);
-      this.ledger.append(plan, mode, proof, measurement);
+      // The ledger row counts only stations actually used by this run; reused
+      // plates remain part of the assembled proof and its cutting ticket.
+      this.ledger.append(plan, mode, { ...proof, traces: freshTraces }, measurement);
       this.proof = proof;
+      this.lastRun = { drawingId: plan.drawingId, revision: plan.revision, quality, mode };
       this.lastMessage = 'Tracing complete';
       return proof;
     } catch (error) {
